@@ -372,12 +372,13 @@ class ZeroLeakMattingEngine:
         )
 
         # 3. Natural rounded shoulders & torso starting at collarbone level (y_collar), NOT cheek level
-        shoulder_half = max(int(pw * 1.85), int(w * 0.24))
+        # Human shoulder half-width is ~1.3-1.5x face width; 1.55x gives natural room without grabbing neighbours
+        shoulder_half = max(int(pw * 1.55), int(w * 0.20))
         torso_h = max(20, h - y_collar)
         cv2.ellipse(
             protect,
             (int(pcx), h),
-            (shoulder_half, int(torso_h * 1.08)),
+            (shoulder_half, int(torso_h * 1.05)),
             0, 180, 360, 1.0, -1,
         )
 
@@ -397,8 +398,11 @@ class ZeroLeakMattingEngine:
                 y1 = max(0, int(sy - sh * 0.75))
                 excl[y1:h, x1:x2] = 1.0
             excl = cv2.GaussianBlur(excl, (0, 0), 5.0)
-            core = (protect > 0.5).astype(np.float32)
-            effective_excl = np.clip(excl * (1.0 - core), 0.0, 1.0)
+            # Only shield primary user's inner head/chest core so an adjacent 2nd person is cleanly erased
+            inner_core = np.zeros((h, w), dtype=np.float32)
+            cv2.ellipse(inner_core, (int(pcx), int(pcy)), (max(10, int(pw * 0.75)), max(10, int(ph * 0.85))), 0, 0, 360, 1.0, -1)
+            cv2.rectangle(inner_core, (max(0, int(pcx - pw * 0.9)), y_collar), (min(w, int(pcx + pw * 0.9)), h), 1.0, -1)
+            effective_excl = np.clip(excl * (1.0 - inner_core), 0.0, 1.0)
             if np.any((out_pha * effective_excl) > 0.15):
                 blocked = True
             out_pha = out_pha * (1.0 - effective_excl)
