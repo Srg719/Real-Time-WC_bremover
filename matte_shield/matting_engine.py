@@ -341,80 +341,49 @@ class ZeroLeakMattingEngine:
                 else:
                     self._secondary_faces = []
 
-        if self._primary_face is None:
+        if self._primary_face is None or not self._secondary_faces:
+            # When NO second human is detected, NEVER clip the primary user's natural silhouette!
+            # (Detached background people/objects are already dropped by _apply_component_anchor.)
             return pha, False
 
         px, py, pw, ph = self._primary_face
         pcx = px + pw * 0.5
         pcy = py + ph * 0.5
 
-        # Build TIGHT primary user head + neck + shoulders silhouette (blocks anyone standing behind shoulders!)
-        protect = np.zeros((h, w), dtype=np.float32)
+        # Compute Voronoi / nearest-person ownership at fast quarter-res so ONLY pixels belonging
+        # to the second human are masked out (never carves geometric notches into the front user!)
+        sw = min(w, 160)
+        sh = max(1, int(round(h * (sw / float(w)))))
+        sx_scale = sw / float(w)
+        sy_scale = sh / float(h)
 
-        # 1. Tight head + hair dome (no wide gap beside cheeks/ears)
-        cv2.ellipse(
-            protect,
-            (int(pcx), int(pcy - ph * 0.10)),
-            (max(12, int(pw * 0.78)), max(12, int(ph * 0.86))),
-            0, 0, 360, 1.0, -1,
-        )
+        yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32)
 
-        # 2. Narrow neck column (keeps region beside cheeks/neck 100% blocked from 2nd humans)
-        y_chin = max(0, int(py + ph * 0.82))
-        y_collar = min(h, int(py + ph * 1.18))
-        neck_half = max(10, int(pw * 0.48))
-        cv2.rectangle(
-            protect,
-            (max(0, int(pcx - neck_half)), y_chin),
-            (min(w, int(pcx + neck_half)), y_collar),
-            1.0,
-            -1,
-        )
+        # Horizontal-dominant distance to primary person's body axis (normalized by face width)
+        p_cx_s = pcx * sx_scale
+        p_cy_s = pcy * sy_scale
+        p_w_s = max(8.0, pw * sx_scale)
+        dist_primary = np.hypot((xx - p_cx_s) / p_w_s, np.maximum(0.0, (p_cy_s - yy)) / (p_w_s * 1.4))
 
-        # 3. Natural rounded shoulders & torso starting at collarbone level (y_collar), NOT cheek level
-        # Human shoulder half-width is ~1.3-1.5x face width; 1.55x gives natural room without grabbing neighbours
-        shoulder_half = max(int(pw * 1.55), int(w * 0.20))
-        torso_h = max(20, h - y_collar)
-        cv2.ellipse(
-            protect,
-            (int(pcx), h),
-            (shoulder_half, int(torso_h * 1.05)),
-            0, 180, 360, 1.0, -1,
-        )
+        excl_s = np.zeros((sh, sw), dtype=np.float32)
+        for (fx, fy, fw, fh) in self._secondary_faces:
+            scx_s = (fx + fw * 0.5) * sx_scale
+            scy_s = (fy + fh * 0.5) * sy_scale
+            sw_s = max(6.0, fw * sx_scale)
+            dist_sec = np.hypot((xx - scx_s) / (sw_s * 1.15), np.maximum(0.0, (scy_s - yy)) / (sw_s * 1.4))
+            # Pixels closer to the 2nd person's body column than to the front user's body column
+            # (with a slight bias favouring the larger front user so their shoulders stay intact)
+            belongs_sec = np.clip((dist_primary * 0.92 - dist_sec) * 3.5 + 0.5, 0.0, 1.0)
+            # Only apply from slightly above the 2nd person's head downward
+            y_top = max(0, int((fy - fh * 0.85) * sy_scale))
+            belongs_sec[:y_top, :] = 0.0
+            excl_s = np.maximum(excl_s, belongs_sec)
 
-        # Tight 3.5px feather only (eliminates wide translucent ghosting of background humans!)
-        protect_soft = cv2.GaussianBlur(protect, (0, 0), 3.5)
+        excl_s = cv2.GaussianBlur(excl_s, (0, 0), 2.5)
+        excl_full = cv2.resize(excl_s, (w, h), interpolation=cv2.INTER_LINEAR)
 
-        blocked = False
-        out_pha = pha
-
-        # 1. Explicit exclusion for every detected secondary human (head + body below them)
-        if self._secondary_faces:
-            excl = np.zeros((h, w), dtype=np.float32)
-            for (sx, sy, sw, sh) in self._secondary_faces:
-                scx = sx + sw * 0.5
-                x1 = max(0, int(scx - sw * 1.7))
-                x2 = min(w, int(scx + sw * 1.7))
-                y1 = max(0, int(sy - sh * 0.75))
-                excl[y1:h, x1:x2] = 1.0
-            excl = cv2.GaussianBlur(excl, (0, 0), 5.0)
-            # Only shield primary user's inner head/chest core so an adjacent 2nd person is cleanly erased
-            inner_core = np.zeros((h, w), dtype=np.float32)
-            cv2.ellipse(inner_core, (int(pcx), int(pcy)), (max(10, int(pw * 0.75)), max(10, int(ph * 0.85))), 0, 0, 360, 1.0, -1)
-            cv2.rectangle(inner_core, (max(0, int(pcx - pw * 0.9)), y_collar), (min(w, int(pcx + pw * 0.9)), h), 1.0, -1)
-            effective_excl = np.clip(excl * (1.0 - inner_core), 0.0, 1.0)
-            if np.any((out_pha * effective_excl) > 0.15):
-                blocked = True
-            out_pha = out_pha * (1.0 - effective_excl)
-
-        # 2. Strict corridor clamp: anything outside the tight head/neck/shoulders envelope is zeroed
-        outside_amount = float(np.mean((out_pha * (1.0 - protect_soft)) > 0.20))
-        if outside_amount > 0.005:
-            blocked = True
-        out_pha = out_pha * np.clip(protect_soft, 0.0, 1.0)
-        # Hard-zero any residual ghosting (<0.22) outside the core
-        out_pha = np.where((protect_soft < 0.35) & (out_pha < 0.35), 0.0, out_pha)
-
+        blocked = bool(np.any((pha * excl_full) > 0.15))
+        out_pha = pha * (1.0 - excl_full)
         return out_pha, blocked
 
     def _harden_and_refine_alpha(self, bgr: np.ndarray, pha: np.ndarray) -> np.ndarray:
