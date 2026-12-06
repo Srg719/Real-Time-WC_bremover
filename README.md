@@ -91,10 +91,10 @@ Measured with `python scripts/benchmark_leak.py` at `640×480` (`downsample_rati
 .\.venv\Scripts\python.exe scripts\benchmark_leak.py
 ```
 
-### Virtual Webcam for Zoom / Discord / Google Meet
-1. Install **OBS Studio** (includes **OBS Virtual Camera**) or **Unity Capture**.
-2. Toggle **`Virtual Webcam Output`** inside Real-Time-WC_bremover.
-3. Select **OBS Virtual Camera** inside Zoom, Discord, or Google Meet.
+### All-in-One Built-In Virtual Webcam (No OBS Needed)
+1. Inside **Real-Time-WC_bremover**, toggle **`Virtual Webcam Output`** (or click **`Install Built-In Virtual Cam (1-Click)`**).
+2. On first use, it automatically installs its built-in **~200 KB DirectShow virtual camera driver** (no OBS Studio or third-party apps required).
+3. In **Zoom, Google Meet, Discord, Chrome, or Teams**, select **`Unity Video Capture`** as your camera.
 
 ---
 

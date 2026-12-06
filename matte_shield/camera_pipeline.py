@@ -169,10 +169,20 @@ class CameraPipeline:
         try:
             import pyvirtualcam
 
-            cam = pyvirtualcam.Camera(width=width, height=height, fps=fps, fmt=pyvirtualcam.PixelFormat.BGR)
-            self._vcam = cam
-            self._vcam_device = str(cam.device)
-            return True, self._vcam_device
+            # Prefer our built-in lightweight UnityCapture driver first; fall back to any available backend
+            last_err = None
+            for backend in ("unitycapture", None):
+                try:
+                    kwargs = {"width": width, "height": height, "fps": fps, "fmt": pyvirtualcam.PixelFormat.BGR}
+                    if backend is not None:
+                        kwargs["backend"] = backend
+                    cam = pyvirtualcam.Camera(**kwargs)
+                    self._vcam = cam
+                    self._vcam_device = str(cam.device)
+                    return True, self._vcam_device
+                except Exception as exc:
+                    last_err = exc
+            return False, f"Unavailable ({last_err})"
         except Exception as exc:
             self._vcam = None
             self._vcam_device = ""

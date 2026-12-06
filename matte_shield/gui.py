@@ -19,6 +19,7 @@ from .camera_pipeline import CameraPipeline, PipelineMode, PipelineSnapshot
 from .config import ICON_PATH, MattingConfig
 from .matting_engine import ZeroLeakMattingEngine
 from .system_profiler import profile_hardware
+from .vcam_driver import install_builtin_vcam, is_builtin_vcam_installed
 
 
 # ---- Ultimate Dark OLED Palette (inspired by DaVinci Resolve / Ultimate-Alarm OLED) ----
@@ -344,7 +345,22 @@ class MatteShieldApp(ctk.CTk):
             progress_color=ACCENT_LIVE, fg_color=SURFACE_2, button_color=TEXT_PRIMARY,
             command=self._on_vcam_toggle,
         )
-        self.sw_vcam.pack(anchor="w", padx=14, pady=(2, 10))
+        self.sw_vcam.pack(anchor="w", padx=14, pady=(2, 6))
+
+        self.btn_vcam_setup = ctk.CTkButton(
+            c4,
+            text="Virtual Cam Driver Ready" if is_builtin_vcam_installed() else "Install Built-In Virtual Cam (1-Click)",
+            height=28,
+            corner_radius=6,
+            fg_color=SURFACE_2,
+            hover_color=SURFACE_HOVER,
+            border_width=1,
+            border_color=BORDER,
+            font=self._font(10),
+            text_color=ACCENT_LIVE if is_builtin_vcam_installed() else TEXT_MUTED,
+            command=self._install_vcam_driver,
+        )
+        self.btn_vcam_setup.pack(fill="x", padx=14, pady=(0, 8))
 
         self.btn_shield = ctk.CTkButton(
             c4, text="Engage Camera Shield", height=34, corner_radius=7,
@@ -566,6 +582,17 @@ class MatteShieldApp(ctk.CTk):
         self.config_obj.color_match_strength = v
         self.lbl_color.configure(text=f"Lighting Match   {int(v * 100)}%")
 
+    def _install_vcam_driver(self) -> None:
+        self.btn_vcam_setup.configure(text="Installing built-in driver...")
+        self.update_idletasks()
+        ok, msg = install_builtin_vcam()
+        if ok:
+            self.btn_vcam_setup.configure(text="Virtual Cam Driver Ready", text_color=ACCENT_LIVE)
+            messagebox.showinfo("Virtual Camera Ready", msg)
+        else:
+            self.btn_vcam_setup.configure(text="Install Built-In Virtual Cam (1-Click)", text_color=TEXT_MUTED)
+            messagebox.showwarning("Virtual Camera Setup", msg)
+
     def _on_vcam_toggle(self) -> None:
         if self.pipeline is None:
             return
@@ -573,11 +600,20 @@ class MatteShieldApp(ctk.CTk):
         ok, msg = self.pipeline.toggle_virtual_cam(want)
         if want and not ok:
             self.sw_vcam.deselect()
-            messagebox.showwarning(
-                "Virtual Camera Driver Needed",
-                f"Could not open virtual camera: {msg}\n\n"
-                "Install OBS Studio (includes OBS Virtual Camera) or Unity Capture on E: to broadcast into Zoom, Discord, or Google Meet.",
-            )
+            if messagebox.askyesno(
+                "One-Time Built-In Virtual Cam Setup",
+                "No virtual camera driver is registered yet.\n\n"
+                "Install the lightweight built-in virtual camera driver (~200 KB, no OBS needed) right now?",
+            ):
+                ok_inst, inst_msg = install_builtin_vcam()
+                if ok_inst:
+                    self.btn_vcam_setup.configure(text="Virtual Cam Driver Ready", text_color=ACCENT_LIVE)
+                    ok2, _ = self.pipeline.toggle_virtual_cam(True)
+                    if ok2:
+                        self.sw_vcam.select()
+                    messagebox.showinfo("Virtual Camera Ready", inst_msg)
+                else:
+                    messagebox.showwarning("Virtual Camera Setup", inst_msg)
 
     def _toggle_shield(self) -> None:
         if self.pipeline is None:
