@@ -1,0 +1,14 @@
+.venv/
+.pip_cache/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+models/*.onnx
+models/*.part
+calibration_profiles/
+dist/
+build/
+*.egg-info/
+*.exe
+matteshield_app.py
