@@ -12,14 +12,6 @@ Instead of cheap binary segmentation with blurry Gaussian halos—which leaks ch
 
 ---
 
-## Built-In Photorealistic Rooms & Live Backgrounds
-
-Includes **4 webcam-perspective photorealistic rooms** (*Office Setup*, *Classroom*, *Dining Room*, *Gaming Room*), **3 lightweight real-time animated live backgrounds** (*Live · Gaming LED*, *Live · Rain Night*, *Live · Aurora Dark*), *Obsidian Studio*, *OLED Black*, *Chroma Green*, and **Custom Image/Video** loading — all matched to your webcam's optical texture, exposure, white-balance, and edge light-wrap so you look physically present in the room.
-
-![Built-In Photorealistic Rooms Showcase](assets/demo_backgrounds.png)
-
----
-
 ## Why Real-Time-WC_bremover Beats Similar GitHub Projects
 
 | Project | Core Model / Approach | Pre-Flight BG/Face/Body Analysis | Zero-Leak Guard & Camera Shield | Crisp Non-Blurry Hair & Edges | Runs Lightly on Low-Spec Windows GPU/CPU |
