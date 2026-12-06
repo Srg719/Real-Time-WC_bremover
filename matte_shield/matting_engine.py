@@ -348,27 +348,41 @@ class ZeroLeakMattingEngine:
         pcx = px + pw * 0.5
         pcy = py + ph * 0.5
 
-        # Build primary user's protected head + torso silhouette ellipse/trapezoid
+        # Build TIGHT primary user head + neck + shoulders silhouette (blocks anyone standing behind shoulders!)
         protect = np.zeros((h, w), dtype=np.float32)
-        # Head + hair dome
+
+        # 1. Tight head + hair dome (no wide gap beside cheeks/ears)
         cv2.ellipse(
             protect,
-            (int(pcx), int(pcy - ph * 0.08)),
-            (max(12, int(pw * 0.95)), max(12, int(ph * 0.95))),
+            (int(pcx), int(pcy - ph * 0.10)),
+            (max(12, int(pw * 0.78)), max(12, int(ph * 0.86))),
             0, 0, 360, 1.0, -1,
         )
-        # Shoulders & torso down to bottom of frame
-        shoulder_half = max(int(pw * 2.05), int(w * 0.22))
-        y_neck = max(0, int(py + ph * 0.72))
-        pts = np.array([
-            [int(pcx - pw * 0.75), y_neck],
-            [int(pcx + pw * 0.75), y_neck],
-            [int(pcx + shoulder_half), h],
-            [int(pcx - shoulder_half), h],
-        ], dtype=np.int32)
-        cv2.fillConvexPoly(protect, pts, 1.0)
-        # Soft feather on the corridor boundary so shoulders aren't sharply clipped if you lean slightly
-        protect_soft = cv2.GaussianBlur(protect, (0, 0), max(5.0, pw * 0.14))
+
+        # 2. Narrow neck column (keeps region beside cheeks/neck 100% blocked from 2nd humans)
+        y_chin = max(0, int(py + ph * 0.82))
+        y_collar = min(h, int(py + ph * 1.18))
+        neck_half = max(10, int(pw * 0.48))
+        cv2.rectangle(
+            protect,
+            (max(0, int(pcx - neck_half)), y_chin),
+            (min(w, int(pcx + neck_half)), y_collar),
+            1.0,
+            -1,
+        )
+
+        # 3. Natural rounded shoulders & torso starting at collarbone level (y_collar), NOT cheek level
+        shoulder_half = max(int(pw * 1.85), int(w * 0.24))
+        torso_h = max(20, h - y_collar)
+        cv2.ellipse(
+            protect,
+            (int(pcx), h),
+            (shoulder_half, int(torso_h * 1.08)),
+            0, 180, 360, 1.0, -1,
+        )
+
+        # Tight 3.5px feather only (eliminates wide translucent ghosting of background humans!)
+        protect_soft = cv2.GaussianBlur(protect, (0, 0), 3.5)
 
         blocked = False
         out_pha = pha
@@ -378,23 +392,24 @@ class ZeroLeakMattingEngine:
             excl = np.zeros((h, w), dtype=np.float32)
             for (sx, sy, sw, sh) in self._secondary_faces:
                 scx = sx + sw * 0.5
-                x1 = max(0, int(scx - sw * 1.6))
-                x2 = min(w, int(scx + sw * 1.6))
-                y1 = max(0, int(sy - sh * 0.65))
+                x1 = max(0, int(scx - sw * 1.7))
+                x2 = min(w, int(scx + sw * 1.7))
+                y1 = max(0, int(sy - sh * 0.75))
                 excl[y1:h, x1:x2] = 1.0
-            excl = cv2.GaussianBlur(excl, (0, 0), 7.0)
-            # Never erase inside the primary user's tight core
+            excl = cv2.GaussianBlur(excl, (0, 0), 5.0)
             core = (protect > 0.5).astype(np.float32)
             effective_excl = np.clip(excl * (1.0 - core), 0.0, 1.0)
             if np.any((out_pha * effective_excl) > 0.15):
                 blocked = True
             out_pha = out_pha * (1.0 - effective_excl)
 
-        # 2. Corridor clamp: suppress any background person entering outside the front user's body zone
-        outside_amount = float(np.mean((out_pha * (1.0 - protect_soft)) > 0.25))
-        if outside_amount > 0.008:
+        # 2. Strict corridor clamp: anything outside the tight head/neck/shoulders envelope is zeroed
+        outside_amount = float(np.mean((out_pha * (1.0 - protect_soft)) > 0.20))
+        if outside_amount > 0.005:
             blocked = True
         out_pha = out_pha * np.clip(protect_soft, 0.0, 1.0)
+        # Hard-zero any residual ghosting (<0.22) outside the core
+        out_pha = np.where((protect_soft < 0.35) & (out_pha < 0.35), 0.0, out_pha)
 
         return out_pha, blocked
 
