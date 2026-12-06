@@ -97,11 +97,17 @@ class CameraPipeline:
         with self._lock:
             self._view_mode = view_mode
 
-    def set_background(self, preset: str, custom_path: str = "") -> None:
+    def set_background(self, preset: str, custom_path: str = "", blur: Optional[float] = None) -> None:
         with self._lock:
             self.config.background_preset = preset
             self.config.custom_background_path = custom_path
+            if blur is not None:
+                self.config.background_blur = float(np.clip(blur, 0.0, 1.0))
             self.bg_provider.reload(preset, custom_path)
+
+    def set_background_blur(self, strength: float) -> None:
+        with self._lock:
+            self.config.background_blur = float(np.clip(strength, 0.0, 1.0))
 
     def start_auto_calibration(self, countdown_sec: float = 3.0) -> None:
         """Run the full Background -> Face -> Body calibration automatically in one click."""

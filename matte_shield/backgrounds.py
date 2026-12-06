@@ -32,6 +32,7 @@ PRESET_LABELS: Dict[str, str] = {
     "studio_dark": "Obsidian Studio",
     "oled_black": "OLED Black",
     "chroma_green": "Chroma Green",
+    "blur_transparent": "Blurry Transparent",
 }
 
 IMAGE_PRESET_FILES: Dict[str, str] = {
@@ -42,6 +43,7 @@ IMAGE_PRESET_FILES: Dict[str, str] = {
 }
 
 LIVE_PRESETS = {"live_gaming_rgb", "live_rain_window", "live_aurora"}
+TRANSPARENT_PRESETS = {"blur_transparent"}
 
 
 def _load_ui_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -146,6 +148,9 @@ def generate_preset_background(preset: str, width: int, height: int) -> np.ndarr
 
     if preset == "privacy_shield":
         return render_privacy_shield(w, h)
+
+    if preset == "blur_transparent":
+        return np.full((h, w, 3), (12, 12, 16), dtype=np.uint8)
 
     # Default: "studio_dark" — Obsidian Studio
     y_grad = np.linspace(0.0, 1.0, h, dtype=np.float32)[:, None, None]
@@ -264,6 +269,10 @@ class BackgroundProvider:
         self._live_renderer = LiveBackgroundRenderer(self.width, self.height)
         self._privacy_frame = render_privacy_shield(self.width, self.height)
         self.reload(preset, custom_path)
+
+    @property
+    def is_transparent_blur(self) -> bool:
+        return self.preset in TRANSPARENT_PRESETS and not self.custom_path
 
     def resize(self, width: int, height: int) -> None:
         if width == self.width and height == self.height:

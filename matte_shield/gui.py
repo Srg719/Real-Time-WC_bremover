@@ -16,7 +16,7 @@ from PIL import Image, ImageTk
 from . import __app_name__, __version__
 from .backgrounds import PRESET_LABELS
 from .camera_pipeline import CameraPipeline, PipelineMode, PipelineSnapshot
-from .config import ICON_PATH, MattingConfig
+from .config import DEFAULT_BLUR_TRANSPARENT_STRENGTH, ICON_PATH, MattingConfig
 from .matting_engine import ZeroLeakMattingEngine
 from .system_profiler import profile_hardware
 from .vcam_driver import install_builtin_vcam, is_builtin_vcam_installed
@@ -68,6 +68,14 @@ class MatteShieldApp(ctk.CTk):
         self._preset_buttons: Dict[str, ctk.CTkButton] = {}
         self._view_buttons: Dict[str, ctk.CTkButton] = {}
         self._sharp_buttons: Dict[str, ctk.CTkButton] = {}
+        self._blur_transparent_mem: float = (
+            self.config_obj.background_blur
+            if self.config_obj.background_preset == "blur_transparent"
+            else DEFAULT_BLUR_TRANSPARENT_STRENGTH
+        )
+        self._opaque_bg_blur_mem: float = (
+            0.0 if self.config_obj.background_preset == "blur_transparent" else self.config_obj.background_blur
+        )
 
         self._build_layout()
         self._bind_shortcuts()
@@ -262,7 +270,8 @@ class MatteShieldApp(ctk.CTk):
         grid_bg.pack(fill="x", padx=14, pady=(0, 6))
         grid_bg.grid_columnconfigure((0, 1), weight=1)
 
-        for idx, (key, label) in enumerate(PRESET_LABELS.items()):
+        grid_presets = [(k, v) for k, v in PRESET_LABELS.items() if k != "blur_transparent"]
+        for idx, (key, label) in enumerate(grid_presets):
             r, c = divmod(idx, 2)
             active = key == self.config_obj.background_preset
             btn = ctk.CTkButton(
@@ -280,6 +289,51 @@ class MatteShieldApp(ctk.CTk):
             )
             btn.grid(row=r, column=c, padx=3, pady=3, sticky="ew")
             self._preset_buttons[key] = btn
+
+        if "blur_transparent" in PRESET_LABELS:
+            active = self.config_obj.background_preset == "blur_transparent"
+            trans_row = (len(grid_presets) + 1) // 2
+            btn_trans = ctk.CTkButton(
+                grid_bg,
+                text=PRESET_LABELS["blur_transparent"],
+                height=30,
+                corner_radius=6,
+                font=self._font(11, "bold" if active else "normal"),
+                fg_color=SURFACE_HOVER if active else SURFACE_2,
+                hover_color=SURFACE_HOVER,
+                border_width=1,
+                border_color=TEXT_MUTED if active else BORDER,
+                text_color=TEXT_PRIMARY if active else TEXT_MUTED,
+                command=lambda: self._on_bg_preset("blur_transparent"),
+            )
+            btn_trans.grid(row=trans_row, column=0, columnspan=2, padx=3, pady=(5, 3), sticky="ew")
+            self._preset_buttons["blur_transparent"] = btn_trans
+
+        is_trans_init = (
+            self.config_obj.background_preset == "blur_transparent"
+            and not self.config_obj.custom_background_path
+        )
+        self.lbl_bg_blur = ctk.CTkLabel(
+            c2,
+            text=self._format_blur_label(self.config_obj.background_blur, is_trans_init),
+            font=self._font(11),
+            text_color=TEXT_MUTED,
+        )
+        self.lbl_bg_blur.pack(anchor="w", padx=14, pady=(4, 0))
+        self.sl_bg_blur = ctk.CTkSlider(
+            c2,
+            from_=0.0,
+            to=1.0,
+            number_of_steps=100,
+            height=16,
+            fg_color=SURFACE_2,
+            progress_color=ACCENT_LIVE,
+            button_color=TEXT_PRIMARY,
+            button_hover_color="#FFFFFF",
+            command=self._on_bg_blur_slide,
+        )
+        self.sl_bg_blur.set(self.config_obj.background_blur)
+        self.sl_bg_blur.pack(fill="x", padx=14, pady=(2, 8))
 
         ctk.CTkButton(
             c2, text="Browse Custom Image / Video...", height=32, corner_radius=6,
@@ -540,6 +594,12 @@ class MatteShieldApp(ctk.CTk):
         if self.pipeline is not None:
             self.pipeline.set_view_mode(val)
 
+    @staticmethod
+    def _format_blur_label(val: float, is_transparent: bool) -> str:
+        if val <= 0.005 and is_transparent:
+            return "Background Blur   0% (Clear)"
+        return f"Background Blur   {int(round(val * 100))}%"
+
     def _on_bg_preset(self, key: str) -> None:
         for k, btn in self._preset_buttons.items():
             active = k == key
@@ -549,18 +609,46 @@ class MatteShieldApp(ctk.CTk):
                 text_color=TEXT_PRIMARY if active else TEXT_MUTED,
                 font=self._font(11, "bold" if active else "normal"),
             )
+        blur_val = self._blur_transparent_mem if key == "blur_transparent" else self._opaque_bg_blur_mem
+        self.config_obj.background_preset = key
+        self.config_obj.custom_background_path = ""
+        self.config_obj.background_blur = blur_val
+        self.sl_bg_blur.set(blur_val)
+        self.lbl_bg_blur.configure(text=self._format_blur_label(blur_val, key == "blur_transparent"))
         if self.pipeline is not None:
-            self.pipeline.set_background(key, "")
+            self.pipeline.set_background(key, "", blur=blur_val)
 
     def _browse_bg(self) -> None:
         path = filedialog.askopenfilename(
             title="Select Crisp Background Image or Video",
             filetypes=[("Media", "*.png *.jpg *.jpeg *.webp *.mp4 *.mkv *.mov"), ("All files", "*.*")],
         )
-        if path and self.pipeline is not None:
-            self.pipeline.set_background("custom", path)
+        if path:
+            blur_val = self._opaque_bg_blur_mem
+            self.config_obj.background_preset = "custom"
+            self.config_obj.custom_background_path = path
+            self.config_obj.background_blur = blur_val
+            self.sl_bg_blur.set(blur_val)
+            self.lbl_bg_blur.configure(text=self._format_blur_label(blur_val, False))
             for btn in self._preset_buttons.values():
                 btn.configure(fg_color=SURFACE_2, border_color=BORDER, text_color=TEXT_MUTED, font=self._font(11))
+            if self.pipeline is not None:
+                self.pipeline.set_background("custom", path, blur=blur_val)
+
+    def _on_bg_blur_slide(self, val: float) -> None:
+        v = round(float(val), 2)
+        is_trans = (
+            self.config_obj.background_preset == "blur_transparent"
+            and not self.config_obj.custom_background_path
+        )
+        if is_trans:
+            self._blur_transparent_mem = v
+        else:
+            self._opaque_bg_blur_mem = v
+        self.config_obj.background_blur = v
+        self.lbl_bg_blur.configure(text=self._format_blur_label(v, is_trans))
+        if self.pipeline is not None:
+            self.pipeline.set_background_blur(v)
 
     def _on_sharpness_change(self, key: str) -> None:
         for k, btn in self._sharp_buttons.items():

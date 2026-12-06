@@ -25,6 +25,7 @@ YUNET_MODEL_URL = (
     "https://github.com/opencv/opencv_zoo/raw/main/models/face_detection_yunet/"
     "face_detection_yunet_2023mar.onnx"
 )
+DEFAULT_BLUR_TRANSPARENT_STRENGTH: float = 0.55
 
 
 @dataclass
@@ -73,6 +74,7 @@ class MattingConfig:
     # Background selection
     background_preset: str = "office"
     custom_background_path: str = ""
+    background_blur: float = 0.0  # 0.0..1.0 slideable background blur strength
 
     # Calibration frame budgets
     bg_calib_frames: int = 40

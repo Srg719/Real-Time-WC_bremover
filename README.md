@@ -58,6 +58,7 @@ flowchart LR
    - **Camera Shield Privacy Curtain** covers the stream on standby, calibration, or whenever you step out of frame (`Space` shortcut).
 3. **Real-Scene Optical & Lighting Match:**
    - Matches background resolution & subtle lens softness to your webcam, adapts room exposure toward your face, harmonises white-balance, and applies subtle physical **Edge Light Wrap** around hair and shoulders.
+   - Includes **Blurry Transparent** mode (live room background with halo-free normalized optical blur) and a real-time **Background Blur (`0–100%`)** slider across all backgrounds.
 4. **Live Diagnostic Views (`1–4` keys):**
    - Switch between **`Live`**, **`Split`**, **`Matte`**, and **`Leak Map`**.
 

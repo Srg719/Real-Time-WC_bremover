@@ -97,8 +97,10 @@ class ZeroLeakMattingEngine:
         self._cached_bg_lab: Optional[np.ndarray] = None
         self._cached_bg_sigma: Optional[np.ndarray] = None
         self._cached_bg_bgr_full: Optional[np.ndarray] = None
-        self._cached_rep_bg_id: Optional[int] = None
+        self._cached_rep_bg_src: Optional[np.ndarray] = None
         self._cached_rep_bg_f32: Optional[np.ndarray] = None
+        self._cached_rep_bg_blur: float = -1.0
+        self._cached_rep_bg_blurred_f32: Optional[np.ndarray] = None
         self._cached_rep_bg_mean: Optional[np.ndarray] = None
         # Single-person privacy guard (hides any 2nd human behind/beside the front user)
         self._face_detector = FaceDetector()
@@ -106,6 +108,7 @@ class ZeroLeakMattingEngine:
         self._primary_face: Optional[Tuple[float, float, float, float]] = None
         self._secondary_faces: list[Tuple[int, int, int, int]] = []
         self._secondary_hold: int = 0
+        self._last_second_person_mask: Optional[np.ndarray] = None
 
     @staticmethod
     def _select_provider(pref: str) -> str:
@@ -158,6 +161,7 @@ class ZeroLeakMattingEngine:
         self._primary_face = tuple(float(v) for v in profile.face_bbox) if (profile and profile.face_bbox) else None
         self._secondary_faces = []
         self._secondary_hold = 0
+        self._last_second_person_mask = None
         self.reset_temporal_state()
 
     def infer_raw_rvm(self, bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
@@ -295,6 +299,7 @@ class ZeroLeakMattingEngine:
              your shoulder cannot bleed into the shot.
         """
         if not self.config.single_person_only:
+            self._last_second_person_mask = None
             return pha, False
 
         h, w = pha.shape
@@ -344,6 +349,7 @@ class ZeroLeakMattingEngine:
         if self._primary_face is None or not self._secondary_faces:
             # When NO second human is detected, NEVER clip the primary user's natural silhouette!
             # (Detached background people/objects are already dropped by _apply_component_anchor.)
+            self._last_second_person_mask = None
             return pha, False
 
         px, py, pw, ph = self._primary_face
@@ -383,6 +389,7 @@ class ZeroLeakMattingEngine:
         excl_full = cv2.resize(excl_s, (w, h), interpolation=cv2.INTER_LINEAR)
 
         blocked = bool(np.any((pha * excl_full) > 0.15))
+        self._last_second_person_mask = excl_full if blocked else None
         out_pha = pha * (1.0 - excl_full)
         return out_pha, blocked
 
@@ -419,7 +426,7 @@ class ZeroLeakMattingEngine:
         bg_out = bg_bgr_f32
 
         # 1. Webcam-alike optical softness & subtle sensor grain on background
-        if self.config.webcam_match:
+        if self.config.webcam_match and self.config.background_blur <= 0.005:
             bg_out = cv2.GaussianBlur(bg_bgr_f32, (3, 3), 0.75)
 
         if strength <= 0.001:
@@ -453,6 +460,91 @@ class ZeroLeakMattingEngine:
             fg_out = fg_out * (1.0 - wrap_amt) + bg_out * wrap_amt
 
         return fg_out, bg_out
+
+    @staticmethod
+    def _blur_frame_fast(frame_f32: np.ndarray, blur_strength: float) -> np.ndarray:
+        """Apply fast multi-scale Gaussian blur for real-time background bokeh."""
+        strength = float(np.clip(blur_strength, 0.0, 1.0))
+        if strength <= 0.005:
+            return frame_f32
+        h, w = frame_f32.shape[:2]
+        sigma_full = (strength ** 1.35) * 32.0
+        ds = 1 if sigma_full < 3.0 else (2 if sigma_full < 9.0 else 4)
+        if ds == 1:
+            return cv2.GaussianBlur(frame_f32, (0, 0), sigma_full)
+        sw = max(16, w // ds)
+        sh = max(16, h // ds)
+        small = cv2.resize(frame_f32, (sw, sh), interpolation=cv2.INTER_AREA)
+        blurred_s = cv2.GaussianBlur(small, (0, 0), sigma_full / float(ds))
+        return cv2.resize(blurred_s, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def _build_blur_transparent_bg(
+        self,
+        orig_f: np.ndarray,
+        alpha: np.ndarray,
+        blur_strength: float,
+        second_person_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Render the live room background with fast, halo-free normalized Gaussian blur."""
+        h, w = orig_f.shape[:2]
+        strength = float(np.clip(blur_strength, 0.0, 1.0))
+
+        if strength <= 0.005:
+            if (
+                second_person_mask is not None
+                and self._cached_bg_bgr_full is not None
+                and self._cached_bg_bgr_full.shape[:2] == (h, w)
+            ):
+                clean_plate = self._cached_bg_bgr_full
+                vis_bg = (alpha < 0.15) & (second_person_mask < 0.15)
+                if np.count_nonzero(vis_bg) > 100:
+                    live_mean = np.mean(orig_f[vis_bg], axis=0)
+                    plate_mean = np.mean(clean_plate[vis_bg], axis=0)
+                    gain = np.clip(live_mean / np.maximum(plate_mean, 1.0), 0.75, 1.35)
+                    clean_plate = np.clip(clean_plate * gain[None, None, :], 0.0, 255.0)
+                excl3 = second_person_mask[:, :, None]
+                return (orig_f * (1.0 - excl3) + clean_plate * excl3).astype(np.float32)
+            return orig_f
+
+        sw = max(16, w // 4)
+        sh = max(16, h // 4)
+        src_s = cv2.resize(orig_f, (sw, sh), interpolation=cv2.INTER_LINEAR)
+        a_s = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_LINEAR)
+
+        if second_person_mask is not None:
+            excl_s = cv2.resize(second_person_mask, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            if self._cached_bg_bgr_full is not None and self._cached_bg_bgr_full.shape[:2] == (h, w):
+                plate_s = cv2.resize(self._cached_bg_bgr_full, (sw, sh), interpolation=cv2.INTER_LINEAR)
+                vis_bg = (a_s < 0.15) & (excl_s < 0.15)
+                if np.count_nonzero(vis_bg) > 20:
+                    live_mean = np.mean(src_s[vis_bg], axis=0)
+                    plate_mean = np.mean(plate_s[vis_bg], axis=0)
+                    gain = np.clip(live_mean / np.maximum(plate_mean, 1.0), 0.75, 1.35)
+                    plate_s = np.clip(plate_s * gain[None, None, :], 0.0, 255.0)
+                excl_s3 = excl_s[:, :, None]
+                src_s = src_s * (1.0 - excl_s3) + plate_s * excl_s3
+            else:
+                a_s = np.maximum(a_s, excl_s)
+
+        # Dilate low-res alpha by 3x3 so coarse edge blocks never leak subject colour into BG blur
+        a_dil = cv2.dilate(a_s, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        w_s = np.clip(1.0 - a_dil * 1.25, 0.0, 1.0).astype(np.float32)
+
+        sigma_full = (strength ** 1.35) * 32.0
+        sigma_s = max(0.55, sigma_full / 4.0)
+
+        num = cv2.GaussianBlur(src_s * w_s[:, :, None], (0, 0), sigma_s)
+        den = cv2.GaussianBlur(w_s, (0, 0), sigma_s)
+        bg_mean = np.mean(src_s, axis=(0, 1))
+        blurred_s = (num + 1e-3 * bg_mean[None, None, :]) / (den[:, :, None] + 1e-3)
+        blurred_s = np.clip(blurred_s, 0.0, 255.0).astype(np.float32)
+        blurred = cv2.resize(blurred_s, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        if strength < 0.12:
+            fade = strength / 0.12
+            blurred = cv2.addWeighted(orig_f, 1.0 - fade, blurred, fade, 0.0)
+
+        return blurred
 
     def process_frame(
         self,
@@ -504,13 +596,6 @@ class ZeroLeakMattingEngine:
         if curtain_active:
             out_bgr = (privacy_curtain if privacy_curtain is not None else bg_bgr).copy()
         else:
-            # Cache float32 replacement background & mean so we don't reallocate every frame
-            bg_id = id(bg_bgr)
-            if self._cached_rep_bg_id != bg_id or self._cached_rep_bg_f32 is None or self._cached_rep_bg_f32.shape[:2] != (h, w):
-                self._cached_rep_bg_id = bg_id
-                self._cached_rep_bg_f32 = bg_bgr.astype(np.float32)
-                self._cached_rep_bg_mean = np.mean(self._cached_rep_bg_f32[::4, ::4].reshape(-1, 3), axis=0)
-
             # Exact Background-Color Unmixing (eliminates bright wall halo around dark hair!):
             # Since camera observed I = alpha*F + (1-alpha)*B_ref, solve F = (I - (1-alpha)*B_ref)/alpha
             # on the semi-transparent hair/edge band and blend with RVM's predicted de-spilled fgr.
@@ -529,10 +614,47 @@ class ZeroLeakMattingEngine:
             else:
                 edge_fg = fgr_bgr
 
-            # Only use raw camera pixels inside the rock-solid interior (alpha > 0.85) so zero wall bleeds into hair
-            interior_weight = np.clip((alpha - 0.78) / 0.16, 0.0, 1.0)[:, :, None]
-            clean_fg = orig_f * interior_weight + edge_fg * (1.0 - interior_weight)
-            clean_fg, matched_bg = self._harmonize_scene(clean_fg, self._cached_rep_bg_f32, alpha)
+            is_blur_transparent = (
+                self.config.background_preset == "blur_transparent"
+                and not self.config.custom_background_path
+            )
+
+            if is_blur_transparent:
+                matched_bg = self._build_blur_transparent_bg(
+                    orig_f, alpha, self.config.background_blur, self._last_second_person_mask
+                )
+                if float(self.config.background_blur) <= 0.005:
+                    clean_fg = orig_f
+                else:
+                    interior_weight = np.clip((alpha - 0.78) / 0.16, 0.0, 1.0)[:, :, None]
+                    clean_fg = orig_f * interior_weight + edge_fg * (1.0 - interior_weight)
+            else:
+                # Cache float32 replacement background by object identity so dynamic frames never hit stale id()
+                same_bg = (
+                    self._cached_rep_bg_src is bg_bgr
+                    and self._cached_rep_bg_f32 is not None
+                    and self._cached_rep_bg_f32.shape[:2] == (h, w)
+                )
+                if not same_bg:
+                    self._cached_rep_bg_src = bg_bgr
+                    self._cached_rep_bg_f32 = bg_bgr.astype(np.float32)
+                    self._cached_rep_bg_mean = np.mean(self._cached_rep_bg_f32[::4, ::4].reshape(-1, 3), axis=0)
+                    self._cached_rep_bg_blur = -1.0
+                    self._cached_rep_bg_blurred_f32 = None
+
+                blur_key = round(float(np.clip(self.config.background_blur, 0.0, 1.0)), 3)
+                if blur_key <= 0.005:
+                    rep_bg_f32 = self._cached_rep_bg_f32
+                else:
+                    if self._cached_rep_bg_blur != blur_key or self._cached_rep_bg_blurred_f32 is None:
+                        self._cached_rep_bg_blurred_f32 = self._blur_frame_fast(self._cached_rep_bg_f32, blur_key)
+                        self._cached_rep_bg_blur = blur_key
+                    rep_bg_f32 = self._cached_rep_bg_blurred_f32
+
+                # Only use raw camera pixels inside the rock-solid interior (alpha > 0.85) so zero wall bleeds into hair
+                interior_weight = np.clip((alpha - 0.78) / 0.16, 0.0, 1.0)[:, :, None]
+                clean_fg = orig_f * interior_weight + edge_fg * (1.0 - interior_weight)
+                clean_fg, matched_bg = self._harmonize_scene(clean_fg, rep_bg_f32, alpha)
 
             a3 = alpha[:, :, None]
             comp = clean_fg * a3 + matched_bg * (1.0 - a3)

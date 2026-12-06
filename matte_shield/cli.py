@@ -11,7 +11,7 @@ import cv2
 from . import __app_name__, __version__
 from .backgrounds import BackgroundProvider, PRESET_LABELS
 from .camera_pipeline import list_cameras
-from .config import MattingConfig
+from .config import DEFAULT_BLUR_TRANSPARENT_STRENGTH, MattingConfig
 from .matting_engine import ZeroLeakMattingEngine, ensure_rvm_model
 from .system_profiler import profile_hardware
 
@@ -53,12 +53,20 @@ def cmd_video(args: argparse.Namespace) -> int:
     h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
 
+    blur = (
+        DEFAULT_BLUR_TRANSPARENT_STRENGTH
+        if (args.blur is None and args.preset == "blur_transparent")
+        else float(args.blur or 0.0)
+    )
+    blur = max(0.0, min(1.0, blur))
+
     cfg = MattingConfig(
         width=w,
         height=h,
         provider_preference=args.provider,
         background_preset=args.preset,
         custom_background_path=args.bg or "",
+        background_blur=blur,
     )
     engine = ZeroLeakMattingEngine(cfg)
     bg_prov = BackgroundProvider(w, h, cfg.background_preset, cfg.custom_background_path)
@@ -99,6 +107,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_vid.add_argument("output", help="Output video path (.mp4)")
     p_vid.add_argument("--preset", choices=list(PRESET_LABELS.keys()), default="studio_dark")
     p_vid.add_argument("--bg", default="", help="Optional custom image/video background path")
+    p_vid.add_argument("--blur", type=float, default=None, help="Background blur strength 0.0..1.0")
     p_vid.add_argument("--provider", choices=["auto", "dml", "cuda", "cpu"], default="auto")
     return p
 
