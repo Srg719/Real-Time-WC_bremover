@@ -311,6 +311,7 @@ class MatteShieldApp(ctk.CTk):
 
         self.sw_bg_fusion = self._toggle_row(c3, "Static Background Suppression", True)
         self.sw_anchor = self._toggle_row(c3, "Subject Anchor Filter", True)
+        self.sw_single_person = self._toggle_row(c3, "Single Person Only (Hide Others)", True)
         self.sw_guided = self._toggle_row(c3, "1px Hair Edge Snap", True)
         self.sw_webcam_match = self._toggle_row(c3, "Real-Scene Optical & Light Match", True)
         self.sw_failclosed = self._toggle_row(c3, "Auto Privacy Shield on Leave", True)
@@ -482,7 +483,15 @@ class MatteShieldApp(ctk.CTk):
             self._telem_labels["fps"].configure(text=f"FPS  {snap.fps:4.1f}")
             self._telem_labels["latency"].configure(text=f"LATENCY  {m.total_ms:4.1f} ms")
             self._telem_labels["provider"].configure(text=f"ENGINE  {short_prov}")
-            self._telem_labels["leak"].configure(text=f"BLOCKED LEAK  {m.suppressed_bg_ratio * 100:4.1f}%")
+            leak_txt = (
+                "2ND PERSON HIDDEN"
+                if m.second_person_blocked
+                else f"BLOCKED LEAK  {m.suppressed_bg_ratio * 100:4.1f}%"
+            )
+            self._telem_labels["leak"].configure(
+                text=leak_txt,
+                text_color="#F59E0B" if m.second_person_blocked else TEXT_MUTED,
+            )
             self._telem_labels["vcam"].configure(
                 text=f"VCAM  {snap.virtual_cam_device}" if snap.virtual_cam_active else "VCAM  OFF",
                 text_color=ACCENT_LIVE if snap.virtual_cam_active else TEXT_MUTED,
@@ -568,6 +577,7 @@ class MatteShieldApp(ctk.CTk):
     def _sync_toggles(self) -> None:
         self.config_obj.use_bg_fusion = bool(self.sw_bg_fusion.get())
         self.config_obj.use_component_anchor = bool(self.sw_anchor.get())
+        self.config_obj.single_person_only = bool(self.sw_single_person.get())
         self.config_obj.use_guided_refine = bool(self.sw_guided.get())
         self.config_obj.webcam_match = bool(self.sw_webcam_match.get())
         self.config_obj.fail_closed = bool(self.sw_failclosed.get())

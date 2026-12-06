@@ -50,3 +50,26 @@ def test_zero_leak_static_bg_suppression_and_component_anchor() -> None:
     assert out.shape == (h, w, 3)
     assert float(np.mean(alpha > 0.08)) == 0.0
     assert metrics.privacy_curtain_active is True
+
+
+def test_single_person_guard_hides_second_human() -> None:
+    h, w = 240, 320
+    cfg = MattingConfig(width=w, height=h, provider_preference="cpu", single_person_only=True)
+    engine = ZeroLeakMattingEngine(cfg, provider="CPUExecutionProvider")
+    # Primary seated human centered in frame
+    engine._primary_face = (130.0, 60.0, 60.0, 70.0)
+    # Second human detected standing off to the right background
+    engine._secondary_faces = [(250, 50, 42, 48)]
+    engine._secondary_hold = 10
+    engine._frame_counter = 2  # skip live detector overwrite
+
+    pha = np.zeros((h, w), dtype=np.float32)
+    pha[50:235, 110:210] = 1.0  # front seated human
+    pha[40:235, 235:305] = 1.0  # second person in background
+
+    dummy_bgr = np.zeros((h, w, 3), dtype=np.uint8)
+    filtered, blocked = engine._apply_single_person_guard(dummy_bgr, pha)
+    assert blocked is True
+    assert filtered[70:200, 130:190].mean() > 0.90, "Primary seated human must remain intact"
+    assert filtered[50:220, 245:300].mean() < 0.05, "Second human in background must be hidden"
+

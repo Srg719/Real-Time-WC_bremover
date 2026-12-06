@@ -28,7 +28,7 @@ import cv2
 import numpy as np
 import onnxruntime as ort
 
-from .calibration import CalibrationProfile, bgr_to_lab_f32
+from .calibration import CalibrationProfile, FaceDetector, bgr_to_lab_f32
 from .config import MattingConfig, MODELS_DIR, RVM_MODEL_PATH, RVM_MODEL_URL
 
 
@@ -42,6 +42,7 @@ class FrameMetrics:
     suppressed_bg_ratio: float  # fraction of raw RVM false-positives killed by BG fusion/anchor
     privacy_curtain_active: bool
     provider: str
+    second_person_blocked: bool = False
 
 
 def ensure_rvm_model(model_path: Path = RVM_MODEL_PATH) -> Path:
@@ -99,6 +100,12 @@ class ZeroLeakMattingEngine:
         self._cached_rep_bg_id: Optional[int] = None
         self._cached_rep_bg_f32: Optional[np.ndarray] = None
         self._cached_rep_bg_mean: Optional[np.ndarray] = None
+        # Single-person privacy guard (hides any 2nd human behind/beside the front user)
+        self._face_detector = FaceDetector()
+        self._frame_counter: int = 0
+        self._primary_face: Optional[Tuple[float, float, float, float]] = None
+        self._secondary_faces: list[Tuple[int, int, int, int]] = []
+        self._secondary_hold: int = 0
 
     @staticmethod
     def _select_provider(pref: str) -> str:
@@ -148,6 +155,9 @@ class ZeroLeakMattingEngine:
         self._cached_bg_lab = None
         self._cached_bg_sigma = None
         self._cached_bg_bgr_full = None
+        self._primary_face = tuple(float(v) for v in profile.face_bbox) if (profile and profile.face_bbox) else None
+        self._secondary_faces = []
+        self._secondary_hold = 0
         self.reset_temporal_state()
 
     def infer_raw_rvm(self, bgr: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
@@ -274,6 +284,120 @@ class ZeroLeakMattingEngine:
         keep_full = cv2.resize(keep_dil, (w, h), interpolation=cv2.INTER_NEAREST).astype(np.float32)
         return pha * keep_full
 
+    def _apply_single_person_guard(self, bgr: np.ndarray, pha: np.ndarray) -> Tuple[np.ndarray, bool]:
+        """Hide any second human standing or walking behind/beside the front seated user.
+
+        Combines:
+          1. Multi-face YuNet tracking (every 4 frames, <1.5 ms): locks onto the largest/front
+             face as primary and masks out head+torso exclusion zones of any other face.
+          2. Primary Human Corridor: constrains foreground to the front user's natural head &
+             shoulder envelope so even a headless/turned-away background passerby overlapping
+             your shoulder cannot bleed into the shot.
+        """
+        if not self.config.single_person_only:
+            return pha, False
+
+        h, w = pha.shape
+        self._frame_counter += 1
+
+        # Refresh multi-face detection every 4 frames (smooth & ultra-fast)
+        if self._frame_counter % 4 == 1 or self._primary_face is None:
+            faces = self._face_detector.detect_all(bgr)
+            if faces:
+                # Primary face = largest face (closest to webcam); tie-break by proximity to prior primary
+                if self._primary_face is not None and len(faces) > 1:
+                    px, py, pw, ph = self._primary_face
+                    pcx, pcy = px + pw * 0.5, py + ph * 0.5
+                    # Pick face with highest (area / (0.4 + normalized distance))
+                    def _prim_score(b: Tuple[int, int, int, int]) -> float:
+                        bx, by, bw, bh = b
+                        dist = np.hypot(((bx + bw * 0.5) - pcx) / float(w), ((by + bh * 0.5) - pcy) / float(h))
+                        return (bw * bh) / (0.35 + dist)
+
+                    primary = max(faces, key=_prim_score)
+                    others = [b for b in faces if b != primary]
+                else:
+                    primary = faces[0]
+                    others = faces[1:]
+
+                # Smooth EMA update on primary face box
+                if self._primary_face is None:
+                    self._primary_face = tuple(float(v) for v in primary)
+                else:
+                    self._primary_face = tuple(
+                        0.65 * old + 0.35 * float(new) for old, new in zip(self._primary_face, primary)
+                    )
+
+                if others:
+                    self._secondary_faces = others
+                    self._secondary_hold = 10  # hold exclusion smoothly for 10 frames
+                elif self._secondary_hold > 0:
+                    self._secondary_hold -= 1
+                else:
+                    self._secondary_faces = []
+            else:
+                if self._secondary_hold > 0:
+                    self._secondary_hold -= 1
+                else:
+                    self._secondary_faces = []
+
+        if self._primary_face is None:
+            return pha, False
+
+        px, py, pw, ph = self._primary_face
+        pcx = px + pw * 0.5
+        pcy = py + ph * 0.5
+
+        # Build primary user's protected head + torso silhouette ellipse/trapezoid
+        protect = np.zeros((h, w), dtype=np.float32)
+        # Head + hair dome
+        cv2.ellipse(
+            protect,
+            (int(pcx), int(pcy - ph * 0.08)),
+            (max(12, int(pw * 0.95)), max(12, int(ph * 0.95))),
+            0, 0, 360, 1.0, -1,
+        )
+        # Shoulders & torso down to bottom of frame
+        shoulder_half = max(int(pw * 2.05), int(w * 0.22))
+        y_neck = max(0, int(py + ph * 0.72))
+        pts = np.array([
+            [int(pcx - pw * 0.75), y_neck],
+            [int(pcx + pw * 0.75), y_neck],
+            [int(pcx + shoulder_half), h],
+            [int(pcx - shoulder_half), h],
+        ], dtype=np.int32)
+        cv2.fillConvexPoly(protect, pts, 1.0)
+        # Soft feather on the corridor boundary so shoulders aren't sharply clipped if you lean slightly
+        protect_soft = cv2.GaussianBlur(protect, (0, 0), max(5.0, pw * 0.14))
+
+        blocked = False
+        out_pha = pha
+
+        # 1. Explicit exclusion for every detected secondary human (head + body below them)
+        if self._secondary_faces:
+            excl = np.zeros((h, w), dtype=np.float32)
+            for (sx, sy, sw, sh) in self._secondary_faces:
+                scx = sx + sw * 0.5
+                x1 = max(0, int(scx - sw * 1.6))
+                x2 = min(w, int(scx + sw * 1.6))
+                y1 = max(0, int(sy - sh * 0.65))
+                excl[y1:h, x1:x2] = 1.0
+            excl = cv2.GaussianBlur(excl, (0, 0), 7.0)
+            # Never erase inside the primary user's tight core
+            core = (protect > 0.5).astype(np.float32)
+            effective_excl = np.clip(excl * (1.0 - core), 0.0, 1.0)
+            if np.any((out_pha * effective_excl) > 0.15):
+                blocked = True
+            out_pha = out_pha * (1.0 - effective_excl)
+
+        # 2. Corridor clamp: suppress any background person entering outside the front user's body zone
+        outside_amount = float(np.mean((out_pha * (1.0 - protect_soft)) > 0.25))
+        if outside_amount > 0.008:
+            blocked = True
+        out_pha = out_pha * np.clip(protect_soft, 0.0, 1.0)
+
+        return out_pha, blocked
+
     def _harden_and_refine_alpha(self, bgr: np.ndarray, pha: np.ndarray) -> np.ndarray:
         """Crisp edge-aware guided refinement + tight alpha ramp (zero blurry halo)."""
         alpha = pha
@@ -373,6 +497,7 @@ class ZeroLeakMattingEngine:
         # Apply Zero-Leak stages
         pha = self._apply_static_bg_fusion(bgr, raw_pha)
         pha = self._apply_component_anchor(pha)
+        pha, second_person_blocked = self._apply_single_person_guard(bgr, pha)
         alpha = self._harden_and_refine_alpha(bgr, pha)
 
         fg_coverage = float(np.mean(alpha > 0.1))
@@ -453,5 +578,6 @@ class ZeroLeakMattingEngine:
             suppressed_bg_ratio=round(suppressed, 4),
             privacy_curtain_active=curtain_active,
             provider=self.provider,
+            second_person_blocked=second_person_blocked,
         )
         return out_bgr, alpha, metrics

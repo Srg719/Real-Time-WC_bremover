@@ -197,8 +197,8 @@ class FaceDetector:
             if cascade_path.is_file():
                 self._cascade = cv2.CascadeClassifier(str(cascade_path))
 
-    def detect_primary(self, bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
-        """Return largest face (x, y, w, h) in original image coordinates, or None."""
+    def detect_all(self, bgr: np.ndarray) -> List[Tuple[int, int, int, int]]:
+        """Return all detected faces (x, y, w, h) sorted largest-first (closest to camera first)."""
         h, w = bgr.shape[:2]
         scale = 320.0 / float(max(w, 1))
         sw, sh = 320, max(1, int(round(h * scale)))
@@ -208,30 +208,30 @@ class FaceDetector:
         if self._yunet is not None:
             self._yunet.setInputSize((sw, sh))
             _, faces = self._yunet.detect(small)
-            if faces is not None and len(faces) > 0:
-                best = max(faces, key=lambda r: float(r[2]) * float(r[3]))
-                fx, fy, fw, fh = best[0], best[1], best[2], best[3]
-                return (
+            if faces is None or len(faces) == 0:
+                return []
+            boxes = []
+            for r in faces:
+                fx, fy, fw, fh = float(r[0]), float(r[1]), float(r[2]), float(r[3])
+                boxes.append((
                     max(0, int(round(fx * inv))),
                     max(0, int(round(fy * inv))),
                     max(1, int(round(fw * inv))),
                     max(1, int(round(fh * inv))),
-                )
-            return None
+                ))
+            boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+            return boxes
 
         if self._cascade is not None and not self._cascade.empty():
             gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
             gray = cv2.equalizeHist(gray)
             faces = self._cascade.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(36, 36))
-            if len(faces) > 0:
-                fx, fy, fw, fh = max(faces, key=lambda r: int(r[2]) * int(r[3]))
-                return (
-                    int(round(fx * inv)),
-                    int(round(fy * inv)),
-                    int(round(fw * inv)),
-                    int(round(fh * inv)),
-                )
-            return None
+            boxes = [
+                (int(round(fx * inv)), int(round(fy * inv)), int(round(fw * inv)), int(round(fh * inv)))
+                for (fx, fy, fw, fh) in faces
+            ]
+            boxes.sort(key=lambda b: b[2] * b[3], reverse=True)
+            return boxes
 
         # 3. Offline YCrCb skin-cluster fallback (upper-center region)
         ycrcb = cv2.cvtColor(small, cv2.COLOR_BGR2YCrCb)
@@ -256,7 +256,12 @@ class FaceDetector:
                     int(round(bw * inv)),
                     int(round(bh * inv)),
                 )
-        return best_box
+        return [best_box] if best_box is not None else []
+
+    def detect_primary(self, bgr: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+        """Return largest face (x, y, w, h) in original image coordinates, or None."""
+        boxes = self.detect_all(bgr)
+        return boxes[0] if boxes else None
 
 
 def bgr_to_lab_f32(bgr: np.ndarray) -> np.ndarray:

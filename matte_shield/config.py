@@ -58,6 +58,7 @@ class MattingConfig:
 
     # Face/Body Connected-Component Anchor (from Pre-Flight Steps 2 & 3)
     use_component_anchor: bool = True
+    single_person_only: bool = True    # Hide any second human walking/standing behind the front user
     min_component_area_ratio: float = 0.015  # Drop stray blobs < 1.5% of frame
 
     # Fail-Closed Privacy Guard
