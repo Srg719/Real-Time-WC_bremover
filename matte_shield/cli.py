@@ -82,10 +82,10 @@ def cmd_video(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="matteshield", description=f"{__app_name__} v{__version__} — Zero-Leak AI Webcam Background Studio")
+    p = argparse.ArgumentParser(prog="real-time-wc-bremover", description=f"{__app_name__} v{__version__} — Zero-Leak AI Webcam Background Studio")
     sub = p.add_subparsers(dest="command")
 
-    p_gui = sub.add_parser("gui", help="Launch MatteShield Studio GUI (default)")
+    p_gui = sub.add_parser("gui", help="Launch Real-Time-WC_bremover Studio GUI (default)")
     p_gui.add_argument("--camera", type=int, default=0)
     p_gui.add_argument("--provider", choices=["auto", "dml", "cuda", "cpu"], default="auto")
 

@@ -94,7 +94,7 @@ def main() -> int:
     avg_total = float(np.mean(total_times[2:]))
     print("\n=== Zero-Leak Audit (Empty Cluttered Room, 15 frames) ===")
     print(f"Raw RVM Alone Leak Rate       : {np.mean(raw_leaks):.3f}% (max {np.max(raw_leaks):.3f}%)")
-    print(f"MatteShield Zero-Leak Rate    : {np.mean(shield_leaks):.3f}% (max {np.max(shield_leaks):.3f}%)")
+    print(f"Real-Time-WC_bremover Leak    : {np.mean(shield_leaks):.3f}% (max {np.max(shield_leaks):.3f}%)")
     print(f"Temporal Flicker (MAD)        : {np.mean(flickers):.5f}")
     print(f"End-to-End Pipeline Latency   : {avg_total:.2f} ms/frame (~{1000.0 / max(avg_total, 0.1):.1f} FPS)")
     return 0

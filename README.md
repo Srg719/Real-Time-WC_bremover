@@ -1,5 +1,6 @@
 # Real-Time-WC_bremover — Zero-Leak, Pre-Calibrated AI Webcam Background Studio
 
+[![CI](https://github.com/Srg719/Real-Time-WC_bremover/actions/workflows/ci.yml/badge.svg)](https://github.com/Srg719/Real-Time-WC_bremover/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-38bdf8.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![ONNX DirectML / CPU](https://img.shields.io/badge/accel-DirectML%20GPU%20%7C%20CPU-a78bfa.svg)](#benchmarks-intel-i5-3470s--nvidia-gt-1030-2-gb)
