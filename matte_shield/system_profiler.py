@@ -123,19 +123,18 @@ def profile_hardware(model_path: Path = RVM_MODEL_PATH, preference: str = "auto"
             selected = "CPUExecutionProvider"
 
     # Choose crisp resolution & downsample_ratio based on measured latency
-    # Keep downsample_ratio >= 0.5 at 640x480 so hair/shoulder edges never look blurry!
     if best_ms <= 30.0:
         tier = "HIGH_FPS_GPU"
         rec_w, rec_h, rec_dsr = 960, 540, 0.5
         notes.append(f"Fast local acceleration ({best_ms:.1f} ms/frame on {selected}).")
-    elif best_ms <= 65.0:
+    elif best_ms <= 45.0:
         tier = "BALANCED"
         rec_w, rec_h, rec_dsr = 640, 480, 0.5
         notes.append(f"Crisp real-time matting ({best_ms:.1f} ms/frame on {selected}).")
     else:
         tier = "LIGHTWEIGHT"
         rec_w, rec_h, rec_dsr = 640, 480, 0.375
-        notes.append(f"Low-spec tuning active ({best_ms:.1f} ms/frame on {selected}).")
+        notes.append(f"Low-latency real-time tuning active ({best_ms:.1f} ms/frame on {selected}).")
 
     return HardwareProfile(
         selected_provider=selected,

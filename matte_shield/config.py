@@ -41,7 +41,7 @@ class MattingConfig:
 
     # Hardware / ONNX inference
     provider_preference: str = "auto"  # "auto" | "dml" | "cuda" | "cpu"
-    downsample_ratio: float = 0.5      # Crisp backbone resolution (0.5 = 320x240 internal for 640x480)
+    downsample_ratio: float = 0.375    # Fast low-latency backbone (0.375 = 240x180 internal for 640x480)
 
     # Zero-Leak Matte Hardening (Crisp hair edges, zero wall-colour halo, zero background bleed)
     alpha_floor: float = 0.18          # Alpha below this snaps strictly to 0.0 (kills floating hair haze)

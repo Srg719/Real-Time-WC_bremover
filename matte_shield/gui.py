@@ -68,6 +68,7 @@ class MatteShieldApp(ctk.CTk):
         self._preset_buttons: Dict[str, ctk.CTkButton] = {}
         self._view_buttons: Dict[str, ctk.CTkButton] = {}
         self._sharp_buttons: Dict[str, ctk.CTkButton] = {}
+        self._ui_cache: Dict[str, object] = {}
         self._blur_transparent_mem: float = (
             self.config_obj.background_blur
             if self.config_obj.background_preset == "blur_transparent"
@@ -350,8 +351,9 @@ class MatteShieldApp(ctk.CTk):
         ctk.CTkLabel(c3, text="Edge Resolution", font=self._font(11), text_color=TEXT_MUTED).pack(anchor="w", padx=14, pady=(0, 4))
         sharp_bar = ctk.CTkFrame(c3, fg_color=SURFACE_2, corner_radius=6, border_width=1, border_color=BORDER)
         sharp_bar.pack(fill="x", padx=14, pady=(0, 10))
+        cur_dsr = str(self.config_obj.downsample_ratio)
         for key, label in (("0.375", "Fast"), ("0.5", "Crisp"), ("0.65", "Ultra")):
-            active = key == "0.5"
+            active = key == cur_dsr
             b = ctk.CTkButton(
                 sharp_bar, text=label, height=26, corner_radius=5,
                 font=self._font(11, "bold" if active else "normal"),
@@ -489,6 +491,7 @@ class MatteShieldApp(ctk.CTk):
         if not ok:
             self.lbl_status.configure(text="Webcam not detected — check camera connection.", text_color="#EF4444")
             return
+        self._highlight_sharpness(str(self.config_obj.downsample_ratio))
         short_prov = "GPU DirectML" if "Dml" in provider else ("CUDA" if "CUDA" in provider else "CPU")
         self._telem_labels["provider"].configure(text=f"ENGINE  {short_prov}")
         self.lbl_status.configure(text=f"Ready ({gpu}) · Run Steps 1 → 2 → 3 or Load Saved Profile")
@@ -501,21 +504,40 @@ class MatteShieldApp(ctk.CTk):
     def _schedule_ui_refresh(self) -> None:
         with self._snap_lock:
             snap = self._latest_snap
+            self._latest_snap = None
         if snap is not None:
             self._render_snap(snap)
-        self.after(33, self._schedule_ui_refresh)
+        self.after(16, self._schedule_ui_refresh)
+
+    def _set_if_changed(self, cache_key: str, widget, **kwargs) -> None:
+        state = tuple(sorted(kwargs.items()))
+        if self._ui_cache.get(cache_key) != state:
+            self._ui_cache[cache_key] = state
+            widget.configure(**kwargs)
 
     def _render_snap(self, snap: PipelineSnapshot) -> None:
-        self.lbl_status.configure(text=snap.status_text)
+        self._set_if_changed("status", self.lbl_status, text=snap.status_text)
 
         if snap.mode == PipelineMode.LIVE:
-            self.pill_state.configure(text="● LIVE", text_color=ACCENT_LIVE)
-            self.btn_shield.configure(text="Engage Camera Shield", fg_color=ACCENT_DANGER, hover_color=ACCENT_DANGER_HOVER)
+            self._set_if_changed("pill_state", self.pill_state, text="● LIVE", text_color=ACCENT_LIVE)
+            self._set_if_changed(
+                "btn_shield",
+                self.btn_shield,
+                text="Engage Camera Shield",
+                fg_color=ACCENT_DANGER,
+                hover_color=ACCENT_DANGER_HOVER,
+            )
         elif snap.mode == PipelineMode.STANDBY:
-            self.pill_state.configure(text="● SHIELD", text_color=TEXT_MUTED)
-            self.btn_shield.configure(text="Resume Live Feed", fg_color=SURFACE_2, hover_color=SURFACE_HOVER)
+            self._set_if_changed("pill_state", self.pill_state, text="● SHIELD", text_color=TEXT_MUTED)
+            self._set_if_changed(
+                "btn_shield",
+                self.btn_shield,
+                text="Resume Live Feed",
+                fg_color=SURFACE_2,
+                hover_color=SURFACE_HOVER,
+            )
         else:
-            self.pill_state.configure(text="● CALIBRATING", text_color="#F59E0B")
+            self._set_if_changed("pill_state", self.pill_state, text="● CALIBRATING", text_color="#F59E0B")
 
         # Video viewport fit
         bgr = snap.preview_bgr
@@ -525,7 +547,7 @@ class MatteShieldApp(ctk.CTk):
         fh, fw = rgb.shape[:2]
         scale = min(lw / float(fw), lh / float(fh))
         nw, nh = max(1, int(fw * scale)), max(1, int(fh * scale))
-        resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_AREA)
+        resized = cv2.resize(rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
         img = ImageTk.PhotoImage(Image.fromarray(resized))
         self._photo_ref = img
         self.video_label.configure(image=img, text="")
@@ -534,19 +556,23 @@ class MatteShieldApp(ctk.CTk):
         if snap.metrics is not None:
             m = snap.metrics
             short_prov = "GPU DirectML" if "Dml" in m.provider else ("CUDA" if "CUDA" in m.provider else "CPU")
-            self._telem_labels["fps"].configure(text=f"FPS  {snap.fps:4.1f}")
-            self._telem_labels["latency"].configure(text=f"LATENCY  {m.total_ms:4.1f} ms")
-            self._telem_labels["provider"].configure(text=f"ENGINE  {short_prov}")
+            self._set_if_changed("fps", self._telem_labels["fps"], text=f"FPS  {snap.fps:4.1f}")
+            self._set_if_changed("latency", self._telem_labels["latency"], text=f"LATENCY  {m.total_ms:4.1f} ms")
+            self._set_if_changed("provider", self._telem_labels["provider"], text=f"ENGINE  {short_prov}")
             leak_txt = (
                 "2ND PERSON HIDDEN"
                 if m.second_person_blocked
                 else f"BLOCKED LEAK  {m.suppressed_bg_ratio * 100:4.1f}%"
             )
-            self._telem_labels["leak"].configure(
+            self._set_if_changed(
+                "leak",
+                self._telem_labels["leak"],
                 text=leak_txt,
                 text_color="#F59E0B" if m.second_person_blocked else TEXT_MUTED,
             )
-            self._telem_labels["vcam"].configure(
+            self._set_if_changed(
+                "vcam",
+                self._telem_labels["vcam"],
                 text=f"VCAM  {snap.virtual_cam_device}" if snap.virtual_cam_active else "VCAM  OFF",
                 text_color=ACCENT_LIVE if snap.virtual_cam_active else TEXT_MUTED,
             )
@@ -555,15 +581,18 @@ class MatteShieldApp(ctk.CTk):
         if snap.profile is not None:
             p = snap.profile
             if p.has_background_model:
-                self.pill_bg.configure(text=f"{p.bg_stability_score:.0f}%", text_color=ACCENT_LIVE)
+                self._set_if_changed("pill_bg", self.pill_bg, text=f"{p.bg_stability_score:.0f}%", text_color=ACCENT_LIVE)
             if p.face_bbox is not None:
-                self.pill_face.configure(text=f"{p.face_lighting_score:.0f}%", text_color=ACCENT_LIVE)
+                self._set_if_changed("pill_face", self.pill_face, text=f"{p.face_lighting_score:.0f}%", text_color=ACCENT_LIVE)
             if p.body_bbox is not None:
-                self.pill_body.configure(text=f"{p.separation_score:.0f}%", text_color=ACCENT_LIVE if p.separation_score >= 45 else "#F59E0B")
-            if p.warnings:
-                self.lbl_calib_hint.configure(text=p.warnings[-1])
-            else:
-                self.lbl_calib_hint.configure(text="")
+                self._set_if_changed(
+                    "pill_body",
+                    self.pill_body,
+                    text=f"{p.separation_score:.0f}%",
+                    text_color=ACCENT_LIVE if p.separation_score >= 45 else "#F59E0B",
+                )
+            hint = p.warnings[-1] if p.warnings else ""
+            self._set_if_changed("calib_hint", self.lbl_calib_hint, text=hint)
 
     def _start_auto_calibration(self) -> None:
         if self.pipeline is not None:
@@ -650,7 +679,7 @@ class MatteShieldApp(ctk.CTk):
         if self.pipeline is not None:
             self.pipeline.set_background_blur(v)
 
-    def _on_sharpness_change(self, key: str) -> None:
+    def _highlight_sharpness(self, key: str) -> None:
         for k, btn in self._sharp_buttons.items():
             active = k == key
             btn.configure(
@@ -658,6 +687,9 @@ class MatteShieldApp(ctk.CTk):
                 text_color=TEXT_PRIMARY if active else TEXT_MUTED,
                 font=self._font(11, "bold" if active else "normal"),
             )
+
+    def _on_sharpness_change(self, key: str) -> None:
+        self._highlight_sharpness(key)
         self.config_obj.downsample_ratio = float(key)
         if self.engine is not None:
             self.engine.reset_temporal_state()

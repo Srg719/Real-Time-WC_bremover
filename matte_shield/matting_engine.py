@@ -99,8 +99,11 @@ class ZeroLeakMattingEngine:
         self._cached_bg_bgr_full: Optional[np.ndarray] = None
         self._cached_rep_bg_src: Optional[np.ndarray] = None
         self._cached_rep_bg_f32: Optional[np.ndarray] = None
+        self._cached_rep_bg_u8: Optional[np.ndarray] = None
+        self._cached_rep_bg_soft_u8: Optional[np.ndarray] = None
         self._cached_rep_bg_blur: float = -1.0
         self._cached_rep_bg_blurred_f32: Optional[np.ndarray] = None
+        self._cached_rep_bg_blurred_u8: Optional[np.ndarray] = None
         self._cached_rep_bg_mean: Optional[np.ndarray] = None
         # Single-person privacy guard (hides any 2nd human behind/beside the front user)
         self._face_detector = FaceDetector()
@@ -171,8 +174,7 @@ class ZeroLeakMattingEngine:
             self.reset_temporal_state()
             self._last_shape = (h, w)
 
-        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB).astype(np.float32) * (1.0 / 255.0)
-        src = np.transpose(rgb, (2, 0, 1))[None, :, :, :]  # (1, 3, H, W)
+        src = cv2.dnn.blobFromImage(bgr, scalefactor=1.0 / 255.0, swapRB=True)  # (1, 3, H, W)
         dsr = np.array([float(self.config.downsample_ratio)], dtype=np.float32)
 
         t0 = time.perf_counter()
@@ -234,12 +236,12 @@ class ZeroLeakMattingEngine:
 
         thresh = np.maximum(self.config.bg_diff_threshold, bg_sigma * self.config.bg_sigma_multiplier)
         bg_match = np.clip((thresh * 1.5 - dist) / np.maximum(thresh * 0.75, 1e-3), 0.0, 1.0)
-        bg_match_full = cv2.resize(bg_match, (w, h), interpolation=cv2.INTER_LINEAR)
 
-        # Smooth foreground protection: 100% protected when pha >= 0.58, full suppression when pha <= 0.28
-        uncertain_weight = np.clip((0.58 - pha) / 0.30, 0.0, 1.0)
-        soft_suppress = 1.0 - (bg_match_full * self.config.bg_suppress_strength * uncertain_weight)
-        return np.clip(pha * soft_suppress, 0.0, 1.0)
+        # Smooth foreground protection at half-res: 100% protected when pha >= 0.58, full suppression when pha <= 0.28
+        uncertain_weight_s = np.clip((0.58 - pha_s) / 0.30, 0.0, 1.0)
+        soft_suppress_s = 1.0 - (bg_match * self.config.bg_suppress_strength * uncertain_weight_s)
+        soft_suppress_full = cv2.resize(soft_suppress_s, (w, h), interpolation=cv2.INTER_LINEAR)
+        return np.clip(pha * soft_suppress_full, 0.0, 1.0)
 
     def _apply_component_anchor(self, pha: np.ndarray) -> np.ndarray:
         """Keep only foreground component(s) anchored to the human subject; runs at fast half-res."""
@@ -396,18 +398,43 @@ class ZeroLeakMattingEngine:
     def _harden_and_refine_alpha(self, bgr: np.ndarray, pha: np.ndarray) -> np.ndarray:
         """Crisp edge-aware guided refinement + tight alpha ramp (zero blurry halo)."""
         alpha = pha
+        h, w = alpha.shape
         if self.config.use_guided_refine:
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) * (1.0 / 255.0)
-            refined = fast_guided_filter(gray, alpha, self.config.guided_radius, self.config.guided_eps)
-            # Apply guided snap strictly on the narrow boundary band so interior & background stay razor sharp
-            edge_band = ((alpha > 0.06) & (alpha < 0.92)).astype(np.float32)
-            alpha = alpha * (1.0 - edge_band * 0.75) + refined * (edge_band * 0.75)
+            gray_u8 = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            if h * w >= 120_000:
+                # Half-res Fast Guided Filter (He & Sun 2015) + sparse edge-band snap
+                sw, sh = max(16, w // 2), max(16, h // 2)
+                g_s = cv2.resize(gray_u8, (sw, sh), interpolation=cv2.INTER_LINEAR).astype(np.float32) * (1.0 / 255.0)
+                a_s = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_LINEAR)
+                r = max(1, int(self.config.guided_radius))
+                ksize = (2 * r + 1, 2 * r + 1)
+                mi = cv2.boxFilter(g_s, cv2.CV_32F, ksize)
+                mp = cv2.boxFilter(a_s, cv2.CV_32F, ksize)
+                ci = cv2.boxFilter(g_s * g_s, cv2.CV_32F, ksize)
+                cip = cv2.boxFilter(g_s * a_s, cv2.CV_32F, ksize)
+                a_c = (cip - mi * mp) / (ci - mi * mi + float(self.config.guided_eps))
+                b_c = mp - a_c * mi
+                ma = cv2.resize(cv2.boxFilter(a_c, cv2.CV_32F, ksize), (w, h), interpolation=cv2.INTER_LINEAR)
+                mb = cv2.resize(cv2.boxFilter(b_c, cv2.CV_32F, ksize), (w, h), interpolation=cv2.INTER_LINEAR)
+                ey, ex = np.nonzero((alpha > 0.06) & (alpha < 0.92))
+                if ey.size:
+                    alpha = alpha.copy()
+                    g_e = gray_u8[ey, ex].astype(np.float32) * (1.0 / 255.0)
+                    ref = np.clip(ma[ey, ex] * g_e + mb[ey, ex], 0.0, 1.0)
+                    alpha[ey, ex] = alpha[ey, ex] * 0.25 + ref * 0.75
+            else:
+                gray = gray_u8.astype(np.float32) * (1.0 / 255.0)
+                refined = fast_guided_filter(gray, alpha, self.config.guided_radius, self.config.guided_eps)
+                edge_band = ((alpha > 0.06) & (alpha < 0.92)).astype(np.float32)
+                alpha = alpha * (1.0 - edge_band * 0.75) + refined * (edge_band * 0.75)
 
         lo = float(self.config.alpha_floor)
         hi = float(max(lo + 0.05, self.config.alpha_ceiling))
-        alpha = np.clip((alpha - lo) / (hi - lo), 0.0, 1.0)
+        alpha = np.clip((alpha - lo) * (1.0 / (hi - lo)), 0.0, 1.0)
         if abs(self.config.edge_gamma - 1.0) > 1e-3:
-            alpha = np.power(alpha, self.config.edge_gamma)
+            my, mx = np.nonzero((alpha > 0.0) & (alpha < 1.0))
+            if my.size:
+                alpha[my, mx] = np.power(alpha[my, mx], self.config.edge_gamma)
         return alpha.astype(np.float32)
 
     def _harmonize_scene(
@@ -546,6 +573,103 @@ class ZeroLeakMattingEngine:
 
         return blurred
 
+    @staticmethod
+    def _blur_frame_fast_u8(frame_u8: np.ndarray, blur_strength: float) -> np.ndarray:
+        """Fast uint8 multi-scale Gaussian blur for real-time background bokeh."""
+        strength = float(np.clip(blur_strength, 0.0, 1.0))
+        if strength <= 0.005:
+            return frame_u8
+        h, w = frame_u8.shape[:2]
+        sigma_full = (strength ** 1.35) * 32.0
+        ds = 1 if sigma_full < 3.0 else (2 if sigma_full < 9.0 else 4)
+        if ds == 1:
+            return cv2.GaussianBlur(frame_u8, (0, 0), sigma_full)
+        sw = max(16, w // ds)
+        sh = max(16, h // ds)
+        small = cv2.resize(frame_u8, (sw, sh), interpolation=cv2.INTER_AREA)
+        blurred_s = cv2.GaussianBlur(small, (0, 0), sigma_full / float(ds))
+        return cv2.resize(blurred_s, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    def _build_blur_transparent_bg_u8(
+        self,
+        bgr: np.ndarray,
+        alpha: np.ndarray,
+        blur_strength: float,
+        second_person_mask: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """Fast uint8 live-room background with halo-free normalized Gaussian blur."""
+        h, w = bgr.shape[:2]
+        strength = float(np.clip(blur_strength, 0.0, 1.0))
+
+        if strength <= 0.005:
+            if (
+                second_person_mask is not None
+                and self._cached_bg_bgr_full is not None
+                and self._cached_bg_bgr_full.shape[:2] == (h, w)
+            ):
+                clean_plate = self._cached_bg_bgr_full
+                vis_bg = (alpha < 0.15) & (second_person_mask < 0.15)
+                orig_f = bgr.astype(np.float32)
+                if np.count_nonzero(vis_bg) > 100:
+                    live_mean = np.mean(orig_f[vis_bg], axis=0)
+                    plate_mean = np.mean(clean_plate[vis_bg], axis=0)
+                    gain = np.clip(live_mean / np.maximum(plate_mean, 1.0), 0.75, 1.35)
+                    clean_plate = np.clip(clean_plate * gain[None, None, :], 0.0, 255.0)
+                excl3 = second_person_mask[:, :, None]
+                return np.clip(orig_f * (1.0 - excl3) + clean_plate * excl3, 0.0, 255.0).astype(np.uint8)
+            return bgr
+
+        sw = max(16, w // 4)
+        sh = max(16, h // 4)
+        src_s = cv2.resize(bgr, (sw, sh), interpolation=cv2.INTER_LINEAR).astype(np.float32)
+        a_s = cv2.resize(alpha, (sw, sh), interpolation=cv2.INTER_LINEAR)
+
+        if second_person_mask is not None:
+            excl_s = cv2.resize(second_person_mask, (sw, sh), interpolation=cv2.INTER_LINEAR)
+            if self._cached_bg_bgr_full is not None and self._cached_bg_bgr_full.shape[:2] == (h, w):
+                plate_s = cv2.resize(self._cached_bg_bgr_full, (sw, sh), interpolation=cv2.INTER_LINEAR)
+                vis_bg = (a_s < 0.15) & (excl_s < 0.15)
+                if np.count_nonzero(vis_bg) > 20:
+                    live_mean = np.mean(src_s[vis_bg], axis=0)
+                    plate_mean = np.mean(plate_s[vis_bg], axis=0)
+                    gain = np.clip(live_mean / np.maximum(plate_mean, 1.0), 0.75, 1.35)
+                    plate_s = np.clip(plate_s * gain[None, None, :], 0.0, 255.0)
+                excl_s3 = excl_s[:, :, None]
+                src_s = src_s * (1.0 - excl_s3) + plate_s * excl_s3
+            else:
+                a_s = np.maximum(a_s, excl_s)
+
+        a_dil = cv2.dilate(a_s, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        w_s = np.clip(1.0 - a_dil * 1.25, 0.0, 1.0).astype(np.float32)
+
+        sigma_full = (strength ** 1.35) * 32.0
+        sigma_s = max(0.55, sigma_full / 4.0)
+
+        num = cv2.GaussianBlur(src_s * w_s[:, :, None], (0, 0), sigma_s)
+        den = cv2.GaussianBlur(w_s, (0, 0), sigma_s)
+        bg_mean = np.mean(src_s, axis=(0, 1))
+        blurred_s = (num + 1e-3 * bg_mean[None, None, :]) / (den[:, :, None] + 1e-3)
+        blurred_s_u8 = np.clip(blurred_s, 0.0, 255.0).astype(np.uint8)
+        blurred_u8 = cv2.resize(blurred_s_u8, (w, h), interpolation=cv2.INTER_LINEAR)
+
+        if strength < 0.12:
+            fade = strength / 0.12
+            blurred_u8 = cv2.addWeighted(bgr, 1.0 - fade, blurred_u8, fade, 0.0)
+
+        return blurred_u8
+
+    @staticmethod
+    def _shift_bgr_u8(bgr: np.ndarray, shift: np.ndarray) -> np.ndarray:
+        """Apply per-channel additive shift in C++ via 256-entry LUT (<0.5 ms at 640x480)."""
+        s = np.round(shift).astype(np.int16)
+        if not np.any(s):
+            return bgr
+        base = np.arange(256, dtype=np.int16)
+        lut = np.empty((1, 256, 3), dtype=np.uint8)
+        for ch in range(3):
+            lut[0, :, ch] = np.clip(base + s[ch], 0, 255).astype(np.uint8)
+        return cv2.LUT(bgr, lut)
+
     def process_frame(
         self,
         bgr: np.ndarray,
@@ -596,23 +720,12 @@ class ZeroLeakMattingEngine:
         if curtain_active:
             out_bgr = (privacy_curtain if privacy_curtain is not None else bg_bgr).copy()
         else:
-            # Exact Background-Color Unmixing (eliminates bright wall halo around dark hair!):
-            # Since camera observed I = alpha*F + (1-alpha)*B_ref, solve F = (I - (1-alpha)*B_ref)/alpha
-            # on the semi-transparent hair/edge band and blend with RVM's predicted de-spilled fgr.
-            fgr_bgr = (fgr_rgb[:, :, ::-1] * 255.0).astype(np.float32)
-            orig_f = bgr.astype(np.float32)
-
-            if self.calibration is not None and self.calibration.bg_bgr is not None:
+            has_cal_bg = self.calibration is not None and self.calibration.bg_bgr is not None
+            if has_cal_bg:
                 if self._cached_bg_bgr_full is None or self._cached_bg_bgr_full.shape[:2] != (h, w):
                     self._cached_bg_bgr_full = cv2.resize(
                         self.calibration.bg_bgr, (w, h), interpolation=cv2.INTER_LINEAR
                     ).astype(np.float32)
-                a_safe = np.maximum(alpha, 0.30)[:, :, None]
-                unmixed = np.clip((orig_f - (1.0 - alpha[:, :, None]) * self._cached_bg_bgr_full) / a_safe, 0.0, 255.0)
-                # Blend RVM's neural de-spilled fgr with mathematically unmixed foreground on edges
-                edge_fg = 0.55 * fgr_bgr + 0.45 * unmixed
-            else:
-                edge_fg = fgr_bgr
 
             is_blur_transparent = (
                 self.config.background_preset == "blur_transparent"
@@ -620,45 +733,108 @@ class ZeroLeakMattingEngine:
             )
 
             if is_blur_transparent:
-                matched_bg = self._build_blur_transparent_bg(
-                    orig_f, alpha, self.config.background_blur, self._last_second_person_mask
+                blur_val = float(self.config.background_blur)
+                bg_u8 = self._build_blur_transparent_bg_u8(
+                    bgr, alpha, blur_val, self._last_second_person_mask
                 )
-                if float(self.config.background_blur) <= 0.005:
-                    clean_fg = orig_f
+                if blur_val <= 0.005:
+                    if self._last_second_person_mask is None:
+                        out_bgr = bgr.copy()
+                    else:
+                        out_bgr = bg_u8.copy()
+                        cv2.copyTo(bgr, (alpha >= 0.5).view(np.uint8), out_bgr)
                 else:
-                    interior_weight = np.clip((alpha - 0.78) / 0.16, 0.0, 1.0)[:, :, None]
-                    clean_fg = orig_f * interior_weight + edge_fg * (1.0 - interior_weight)
+                    out_bgr = bg_u8.copy()
+                    solid_mask = alpha >= 0.995
+                    cv2.copyTo(bgr, solid_mask.view(np.uint8), out_bgr)
+                    ey, ex = np.nonzero((alpha > 0.005) & (~solid_mask))
+                    if ey.size:
+                        ae = alpha[ey, ex][:, None]
+                        orig_e = bgr[ey, ex].astype(np.float32)
+                        fgr_e = fgr_rgb[ey, ex][:, ::-1] * 255.0
+                        if has_cal_bg and self._cached_bg_bgr_full is not None:
+                            cal_e = self._cached_bg_bgr_full[ey, ex]
+                            unmixed_e = np.clip((orig_e - (1.0 - ae) * cal_e) / np.maximum(ae, 0.30), 0.0, 255.0)
+                            edge_fg = 0.55 * fgr_e + 0.45 * unmixed_e
+                        else:
+                            edge_fg = fgr_e
+                        int_w = np.clip((ae - 0.78) / 0.16, 0.0, 1.0)
+                        fg_e = orig_e * int_w + edge_fg * (1.0 - int_w)
+                        bg_e = bg_u8[ey, ex].astype(np.float32)
+                        out_bgr[ey, ex] = np.clip(fg_e * ae + bg_e * (1.0 - ae), 0.0, 255.0).astype(np.uint8)
             else:
-                # Cache float32 replacement background by object identity so dynamic frames never hit stale id()
+                # Cache replacement background by object identity so dynamic frames never hit stale id()
                 same_bg = (
                     self._cached_rep_bg_src is bg_bgr
-                    and self._cached_rep_bg_f32 is not None
-                    and self._cached_rep_bg_f32.shape[:2] == (h, w)
+                    and self._cached_rep_bg_u8 is not None
+                    and self._cached_rep_bg_u8.shape[:2] == (h, w)
                 )
                 if not same_bg:
                     self._cached_rep_bg_src = bg_bgr
-                    self._cached_rep_bg_f32 = bg_bgr.astype(np.float32)
-                    self._cached_rep_bg_mean = np.mean(self._cached_rep_bg_f32[::4, ::4].reshape(-1, 3), axis=0)
+                    self._cached_rep_bg_u8 = np.ascontiguousarray(bg_bgr, dtype=np.uint8)
+                    self._cached_rep_bg_soft_u8 = None
                     self._cached_rep_bg_blur = -1.0
-                    self._cached_rep_bg_blurred_f32 = None
+                    self._cached_rep_bg_blurred_u8 = None
 
                 blur_key = round(float(np.clip(self.config.background_blur, 0.0, 1.0)), 3)
                 if blur_key <= 0.005:
-                    rep_bg_f32 = self._cached_rep_bg_f32
+                    if self.config.webcam_match:
+                        if self._cached_rep_bg_soft_u8 is None:
+                            self._cached_rep_bg_soft_u8 = cv2.GaussianBlur(self._cached_rep_bg_u8, (3, 3), 0.75)
+                        bg_u8 = self._cached_rep_bg_soft_u8
+                    else:
+                        bg_u8 = self._cached_rep_bg_u8
                 else:
-                    if self._cached_rep_bg_blur != blur_key or self._cached_rep_bg_blurred_f32 is None:
-                        self._cached_rep_bg_blurred_f32 = self._blur_frame_fast(self._cached_rep_bg_f32, blur_key)
+                    if self._cached_rep_bg_blur != blur_key or self._cached_rep_bg_blurred_u8 is None:
+                        self._cached_rep_bg_blurred_u8 = self._blur_frame_fast_u8(self._cached_rep_bg_u8, blur_key)
                         self._cached_rep_bg_blur = blur_key
-                    rep_bg_f32 = self._cached_rep_bg_blurred_f32
+                    bg_u8 = self._cached_rep_bg_blurred_u8
 
-                # Only use raw camera pixels inside the rock-solid interior (alpha > 0.85) so zero wall bleeds into hair
-                interior_weight = np.clip((alpha - 0.78) / 0.16, 0.0, 1.0)[:, :, None]
-                clean_fg = orig_f * interior_weight + edge_fg * (1.0 - interior_weight)
-                clean_fg, matched_bg = self._harmonize_scene(clean_fg, rep_bg_f32, alpha)
+                strength = float(self.config.color_match_strength)
+                shift = np.zeros(3, dtype=np.float32)
+                apply_wrap = False
+                if strength > 0.001:
+                    sub_mask = alpha[::8, ::8] > 0.78
+                    if np.count_nonzero(sub_mask) >= 12:
+                        fg_mean = np.mean(bgr[::8, ::8][sub_mask], axis=0)
+                        bg_mean = np.mean(bg_u8[::8, ::8].reshape(-1, 3), axis=0)
+                        fg_lum = float(0.114 * fg_mean[0] + 0.587 * fg_mean[1] + 0.299 * fg_mean[2])
+                        bg_lum = float(0.114 * bg_mean[0] + 0.587 * bg_mean[1] + 0.299 * bg_mean[2])
+                        if self.config.webcam_match and bg_lum > 18.0 and fg_lum > 20.0:
+                            lum_ratio = np.clip(fg_lum / bg_lum, 0.72, 1.28)
+                            adapt_gain = 1.0 + (lum_ratio - 1.0) * min(0.45, strength * 1.4)
+                            if abs(adapt_gain - 1.0) > 0.01:
+                                bg_u8 = cv2.convertScaleAbs(bg_u8, alpha=float(adapt_gain))
+                                bg_mean = bg_mean * adapt_gain
+                        shift = np.clip((bg_mean - fg_mean) * strength, -16.0, 16.0).astype(np.float32)
+                        apply_wrap = self.config.webcam_match
 
-            a3 = alpha[:, :, None]
-            comp = clean_fg * a3 + matched_bg * (1.0 - a3)
-            out_bgr = np.clip(comp, 0, 255).astype(np.uint8)
+                fg_u8 = self._shift_bgr_u8(bgr, shift) if strength > 0.001 else bgr
+                out_bgr = bg_u8.copy()
+                solid_mask = alpha >= 0.995
+                cv2.copyTo(fg_u8, solid_mask.view(np.uint8), out_bgr)
+
+                ey, ex = np.nonzero((alpha > 0.005) & (~solid_mask))
+                if ey.size:
+                    ae = alpha[ey, ex][:, None]
+                    orig_e = bgr[ey, ex].astype(np.float32)
+                    fgr_e = fgr_rgb[ey, ex][:, ::-1] * 255.0
+                    if has_cal_bg and self._cached_bg_bgr_full is not None:
+                        cal_e = self._cached_bg_bgr_full[ey, ex]
+                        unmixed_e = np.clip((orig_e - (1.0 - ae) * cal_e) / np.maximum(ae, 0.30), 0.0, 255.0)
+                        edge_fg = 0.55 * fgr_e + 0.45 * unmixed_e
+                    else:
+                        edge_fg = fgr_e
+                    int_w = np.clip((ae - 0.78) / 0.16, 0.0, 1.0)
+                    fg_e = orig_e * int_w + edge_fg * (1.0 - int_w)
+                    if strength > 0.001:
+                        fg_e = np.clip(fg_e + shift[None, :], 0.0, 255.0)
+                    bg_e = bg_u8[ey, ex].astype(np.float32)
+                    if apply_wrap:
+                        rim = np.clip(4.0 * ae * (1.0 - ae), 0.0, 1.0)
+                        wrap_amt = rim * min(0.28, strength * 0.95)
+                        fg_e = fg_e * (1.0 - wrap_amt) + bg_e * wrap_amt
+                    out_bgr[ey, ex] = np.clip(fg_e * ae + bg_e * (1.0 - ae), 0.0, 255.0).astype(np.uint8)
 
         # Diagnostic view modes
         if view_mode == "alpha_matte":

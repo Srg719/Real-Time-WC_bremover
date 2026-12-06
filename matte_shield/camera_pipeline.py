@@ -75,6 +75,12 @@ class CameraPipeline:
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._cap_thread: Optional[threading.Thread] = None
+        self._raw_lock = threading.Lock()
+        self._frame_event = threading.Event()
+        self._latest_raw_frame: Optional[np.ndarray] = None
+        self._latest_raw_seq: int = 0
+        self._last_processed_seq: int = 0
         self._cap: Optional[cv2.VideoCapture] = None
         self._vcam = None
         self._vcam_device: str = ""
@@ -226,21 +232,48 @@ class CameraPipeline:
         self.bg_provider.resize(actual_w, actual_h)
 
         self._stop_event.clear()
+        self._latest_raw_frame = None
+        self._latest_raw_seq = 0
+        self._last_processed_seq = 0
+        self._frame_event.clear()
+        self._cap_thread = threading.Thread(target=self._capture_loop, name="MatteShieldGrabber", daemon=True)
+        self._cap_thread.start()
         self._thread = threading.Thread(target=self._run_loop, name="MatteShieldPipeline", daemon=True)
         self._thread.start()
         return True
 
     def stop(self) -> None:
         self._stop_event.set()
+        self._frame_event.set()
         if self._thread is not None:
             self._thread.join(timeout=2.0)
             self._thread = None
+        if self._cap_thread is not None:
+            self._cap_thread.join(timeout=2.0)
+            self._cap_thread = None
         if self._cap is not None:
             self._cap.release()
             self._cap = None
         with self._lock:
             self._close_vcam_locked()
         self.bg_provider.close()
+
+    def _capture_loop(self) -> None:
+        """Continuously drain DirectShow camera buffer so processing always gets the freshest frame."""
+        while not self._stop_event.is_set():
+            cap = self._cap
+            if cap is None:
+                break
+            ok, frame = cap.read()
+            if not ok or frame is None:
+                time.sleep(0.005)
+                continue
+            if self.config.mirror:
+                frame = cv2.flip(frame, 1)
+            with self._raw_lock:
+                self._latest_raw_frame = frame
+                self._latest_raw_seq += 1
+                self._frame_event.set()
 
     def _draw_overlay(self, frame: np.ndarray, title: str, subtitle: str, progress: float,
                       box: Optional[Tuple[int, int, int, int]] = None) -> np.ndarray:
@@ -286,13 +319,15 @@ class CameraPipeline:
         while not self._stop_event.is_set():
             if self._cap is None:
                 break
-            ok, frame = self._cap.read()
-            if not ok or frame is None:
-                time.sleep(0.01)
+            if not self._frame_event.wait(timeout=0.05):
                 continue
-
-            if self.config.mirror:
-                frame = cv2.flip(frame, 1)
+            with self._raw_lock:
+                seq = self._latest_raw_seq
+                frame = self._latest_raw_frame
+                self._frame_event.clear()
+            if frame is None or seq == self._last_processed_seq:
+                continue
+            self._last_processed_seq = seq
 
             h, w = frame.shape[:2]
             with self._lock:
@@ -414,8 +449,8 @@ class CameraPipeline:
                     frame, bg_frame, privacy_curtain=curtain, view_mode=view_mode
                 )
                 preview = comp
-                # Virtual cam always gets the clean composite (never raw split view!)
-                if view_mode == "composite":
+                # Virtual cam always gets the clean composite (only re-render if VCam is active & view != composite)
+                if view_mode == "composite" or self._vcam is None:
                     vcam_frame = comp
                 else:
                     clean_comp, _, _ = self.engine.process_frame(
