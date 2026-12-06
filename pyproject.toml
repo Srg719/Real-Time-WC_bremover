@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "real-time-wc-bremover"
-version = "0.1.0"
+version = "0.2.0"
 description = "Real-Time-WC_bremover — Zero-leak, pre-calibrated real-time AI webcam background studio with DirectML GPU + CPU acceleration."
 readme = "README.md"
 license = { text = "MIT" }
